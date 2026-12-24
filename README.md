@@ -69,13 +69,47 @@ The prefix key is built from the request body, per endpoint:
 
 | Endpoint | Key |
 |---|---|
-| `POST /v1/chat/completions` | the `messages` array, serialized in order |
+| `POST /v1/chat/completions` | `tools` + the `messages` array, serialized in order |
 | `POST /v1/completions` | the `prompt` field |
-| `POST /v1/messages` (Anthropic-style) | `system` + the `messages` array |
+| `POST /v1/messages` (Anthropic-style) | `tools` + the `messages` array |
+| `POST /v1/responses` (OpenAI Responses API) | `instructions` + `tools` + the `input` field |
+
+The stable part of a session comes first and the growing conversation last, so
+each turn of an agent session extends the previous turn's key instead of
+replacing it.
+
+Two known gaps in the keys above:
+
+- `/v1/messages` does not include Anthropic's top-level `system` field, even
+  though the engine renders it first. Two sessions that share a first message
+  but have different system prompts therefore produce the same key.
+- `/v1/responses` keys only on what the request carries. A client that keeps
+  state on the server — `store` with `previous_response_id`, a `conversation`,
+  or `item_reference` items — sends only the new turn, so the key is short and
+  unrelated to the earlier turns.
 
 Multimodal parts are handled too: remote media URLs can be rejected up front via
 `proxy.remote_media_url_policy` (set it to a 4xx/5xx status to refuse requests
-that would make the backend fetch from the internet).
+that would make the backend fetch from the internet). The guard covers
+`image_url` and `video_url` on chat-style requests and `input_image` /
+`input_file` on Responses requests.
+
+### Stateful Responses requests need a single replica
+
+CART routes by request content and keeps no map from a response id to the
+replica that produced it. Engines typically keep responses in process memory
+(sglang's store is a per-process dict), so with more than one replica these
+flows reach the right engine only by chance:
+
+| Request | Why it breaks |
+|---|---|
+| `POST /v1/responses` with `previous_response_id` | the key does not identify the creator; the engine answers "previous response not found" unless the request happens to return to it |
+| `GET /v1/responses/{id}` (polling a `background: true` response) | not a routed path, so it is proxied to the least-loaded replica |
+| `POST /v1/responses/{id}/cancel` | same |
+
+Until CART tracks response ids, use `store: false` and stateless turns (resend
+the history in `input`, which is what agent clients such as Codex CLI do), or
+put stateful traffic behind a single replica or a session-sticky load balancer.
 
 ## Quick start
 
@@ -170,6 +204,7 @@ before it runs out of CPU.
 | POST | `/v1/chat/completions` | proxied, cache-aware routing |
 | POST | `/v1/completions` | proxied, cache-aware routing |
 | POST | `/v1/messages` | proxied, cache-aware routing |
+| POST | `/v1/responses` | proxied, cache-aware routing |
 | GET | `/v1/models` | proxied, then **cached for 10 minutes** |
 | GET | `/health` | healthy replica count; `503` when none are healthy |
 | GET | `/workers` | per-replica load, health, circuit-breaker state |
