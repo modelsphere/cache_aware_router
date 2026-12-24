@@ -179,16 +179,19 @@ fn get_media_url<'v>(item: &'v serde_json::Value, key: &str) -> Option<&'v str> 
 
 /// Map a content part's `type` to the field its URL lives under.
 ///
-/// Chat Completions and Anthropic messages use `image_url` / `video_url`; the
-/// Responses API names the part `input_image` but still carries the URL under
-/// `image_url`. The table is shared across all paths on purpose: recognizing a
-/// part type that a given API would not send only makes the guard stricter,
-/// never weaker.
+/// Chat Completions and Anthropic messages use `image_url` / `video_url`. The
+/// Responses API names an image part `input_image` but still carries the URL
+/// under `image_url`, and adds `input_file`, whose remote form is `file_url` —
+/// a form that exists on Responses only, which is exactly why it was missing
+/// here. The table is shared across all paths on purpose: recognizing a part
+/// type that a given API would not send only makes the guard stricter, never
+/// weaker.
 fn media_url_field(part_type: &str) -> Option<&'static str> {
     match part_type {
         "image_url" => Some("image_url"),
         "video_url" => Some("video_url"),
         "input_image" => Some("image_url"),
+        "input_file" => Some("file_url"),
         _ => None,
     }
 }
@@ -924,6 +927,36 @@ mod tests {
         // field and miss (or invent) a violation.
         let json = parse_json(
             r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":"https://example.com/a.png"}]}],"input":"text"}"#,
+        );
+        assert!(validate_remote_media(json.as_ref(), "/v1/responses", 400).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_responses_block_remote_input_file_url() {
+        // `input_file` + `file_url` is a Responses-only shape, which is exactly
+        // why it was missing from the guard.
+        let json = parse_json(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_file","file_url":"https://example.com/a.pdf"}]}]}"#,
+        );
+        let result = validate_remote_media(json.as_ref(), "/v1/responses", 400);
+        assert_eq!(
+            response_status(result.unwrap_err()),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn test_responses_allow_input_file_with_file_id() {
+        let json = parse_json(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file-123"}]}]}"#,
+        );
+        assert!(validate_remote_media(json.as_ref(), "/v1/responses", 400).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_responses_allow_input_file_with_base64_data() {
+        let json = parse_json(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_file","file_data":"data:application/pdf;base64,abc","filename":"a.pdf"}]}]}"#,
         );
         assert!(validate_remote_media(json.as_ref(), "/v1/responses", 400).is_ok());
     }

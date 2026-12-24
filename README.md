@@ -78,9 +78,38 @@ The stable part of a session comes first and the growing conversation last, so
 each turn of an agent session extends the previous turn's key instead of
 replacing it.
 
+Two known gaps in the keys above:
+
+- `/v1/messages` does not include Anthropic's top-level `system` field, even
+  though the engine renders it first. Two sessions that share a first message
+  but have different system prompts therefore produce the same key.
+- `/v1/responses` keys only on what the request carries. A client that keeps
+  state on the server — `store` with `previous_response_id`, a `conversation`,
+  or `item_reference` items — sends only the new turn, so the key is short and
+  unrelated to the earlier turns.
+
 Multimodal parts are handled too: remote media URLs can be rejected up front via
 `proxy.remote_media_url_policy` (set it to a 4xx/5xx status to refuse requests
-that would make the backend fetch from the internet).
+that would make the backend fetch from the internet). The guard covers
+`image_url` and `video_url` on chat-style requests and `input_image` /
+`input_file` on Responses requests.
+
+### Stateful Responses requests need a single replica
+
+CART routes by request content and keeps no map from a response id to the
+replica that produced it. Engines typically keep responses in process memory
+(sglang's store is a per-process dict), so with more than one replica these
+flows reach the right engine only by chance:
+
+| Request | Why it breaks |
+|---|---|
+| `POST /v1/responses` with `previous_response_id` | the key does not identify the creator; the engine answers "previous response not found" unless the request happens to return to it |
+| `GET /v1/responses/{id}` (polling a `background: true` response) | not a routed path, so it is proxied to the least-loaded replica |
+| `POST /v1/responses/{id}/cancel` | same |
+
+Until CART tracks response ids, use `store: false` and stateless turns (resend
+the history in `input`, which is what agent clients such as Codex CLI do), or
+put stateful traffic behind a single replica or a session-sticky load balancer.
 
 ## Quick start
 

@@ -344,6 +344,14 @@ mod tests {
     /// turn 1 and appends to it, which is exactly the shape cache-aware routing
     /// exists for. Before `/v1/responses` was routed explicitly this text was
     /// empty and both turns went to whichever worker was least loaded.
+    ///
+    /// The worker that served turn 1 is deliberately given some load before
+    /// turn 2, so least-load would pick a *different* worker. Without that, all
+    /// workers sit at 0 and the random tie-break in `select_worker` returns the
+    /// same index about 1 run in 4 — a broken extractor would then surface as a
+    /// flaky failure rather than a deterministic one. The added load stays
+    /// under `balance_abs_threshold`, so it does not trip the imbalance check
+    /// that would deliberately route away from a cached worker.
     #[test]
     fn test_responses_two_turn_session_hits_same_worker() {
         let router = router_with(4);
@@ -358,14 +366,46 @@ mod tests {
             "what is the capital of France",
             "and what is its population",
         ]));
-        let second = router.select_worker(&turn2, None).expect("turn 2 routed");
 
+        // The prefix must be attributed to the worker that served turn 1 ...
+        let matched = router.tree.prefix_match_with_counts(&turn2);
+        assert_eq!(
+            matched.tenant.as_ref(),
+            router.workers[first].url(),
+            "turn 2's prefix was attributed to {} instead of the worker that served turn 1 ({})",
+            matched.tenant,
+            router.workers[first].url()
+        );
+        assert!(
+            matched.matched_char_count > 0,
+            "turn 2 matched no characters of turn 1's prefix"
+        );
+
+        // ... and that attribution must actually decide the route, even when
+        // least-load points elsewhere.
+        router.workers[first].increment_load();
+        router.workers[first].increment_load();
+        let loads: Vec<usize> = router.workers.iter().map(|w| w.effective_load()).collect();
+        assert!(
+            loads[first]
+                > *loads
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != first)
+                    .map(|(_, l)| l)
+                    .min()
+                    .unwrap(),
+            "test setup failed to make the cached worker the non-obvious choice: {loads:?}"
+        );
+
+        let second = router.select_worker(&turn2, None).expect("turn 2 routed");
         assert_eq!(
             first,
             second,
-            "turn 2 left the worker that holds the prefix ({} -> {})",
+            "turn 2 left the worker that holds the prefix ({} -> {}), loads={:?}",
             router.workers[first].url(),
-            router.workers[second].url()
+            router.workers[second].url(),
+            loads
         );
     }
 
