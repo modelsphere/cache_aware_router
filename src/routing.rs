@@ -276,3 +276,105 @@ impl Drop for CacheRouter {
         self.eviction_shutdown.store(true, Ordering::Relaxed);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit_breaker::CircuitBreakerConfig;
+    use crate::config::HealthConfig;
+    use crate::proxy::extract_request_text;
+
+    fn router_with(n: usize) -> CacheRouter {
+        let workers: Arc<[Arc<Worker>]> = (0..n)
+            .map(|i| {
+                Arc::new(Worker::new(
+                    format!("http://w{i}"),
+                    // `is_available` is `load < max_load`, so 0 would make every
+                    // worker unavailable and select_worker would return None.
+                    64,
+                    0,
+                    HealthConfig {
+                        endpoint: "/v1/models".to_string(),
+                        interval: Duration::from_secs(10),
+                        failure_threshold: 3,
+                        success_threshold: 2,
+                    },
+                    CircuitBreakerConfig::default(),
+                ))
+            })
+            .collect();
+
+        CacheRouter::new(
+            workers,
+            CacheConfig {
+                cache_threshold: 0.5,
+                match_abs_threshold: 0,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 1.5,
+                // 0 keeps the background eviction task from being spawned, so
+                // the test needs no reactor of its own.
+                eviction_interval_secs: 0,
+                max_tree_size: 1 << 20,
+                daily_cleanup_hour_utc: -1,
+            },
+        )
+    }
+
+    fn responses_body(turns: &[&str]) -> String {
+        let items: Vec<String> = turns
+            .iter()
+            .map(|t| {
+                format!(
+                    r#"{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{t}"}}]}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"model":"m","instructions":"you are a helpful assistant","input":[{}]}}"#,
+            items.join(",")
+        )
+    }
+
+    fn routing_text(body: &str) -> String {
+        let json: Option<serde_json::Value> = serde_json::from_str(body).ok();
+        extract_request_text(json.as_ref(), "/v1/responses")
+    }
+
+    /// A two-turn Responses session must land on the same worker: turn 2 repeats
+    /// turn 1 and appends to it, which is exactly the shape cache-aware routing
+    /// exists for. Before `/v1/responses` was routed explicitly this text was
+    /// empty and both turns went to whichever worker was least loaded.
+    #[test]
+    fn test_responses_two_turn_session_hits_same_worker() {
+        let router = router_with(4);
+
+        let turn1 = routing_text(&responses_body(&["what is the capital of France"]));
+        assert!(!turn1.is_empty(), "turn 1 produced no routing text");
+
+        let first = router.select_worker(&turn1, None).expect("turn 1 routed");
+        router.record_routed(first, &turn1);
+
+        let turn2 = routing_text(&responses_body(&[
+            "what is the capital of France",
+            "and what is its population",
+        ]));
+        let second = router.select_worker(&turn2, None).expect("turn 2 routed");
+
+        assert_eq!(
+            first,
+            second,
+            "turn 2 left the worker that holds the prefix ({} -> {})",
+            router.workers[first].url(),
+            router.workers[second].url()
+        );
+    }
+
+    /// Guards the regression the issue describes: with no extractor for the
+    /// path, the routing text is empty and affinity is impossible.
+    #[test]
+    fn test_unrouted_path_still_yields_empty_text() {
+        assert!(!routing_text(r#"{"input":"x"}"#).is_empty());
+        let json: Option<serde_json::Value> = serde_json::from_str(r#"{"input":"x"}"#).ok();
+        assert!(extract_request_text(json.as_ref(), "/v1/embeddings").is_empty());
+    }
+}

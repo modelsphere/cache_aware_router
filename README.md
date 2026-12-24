@@ -69,9 +69,14 @@ The prefix key is built from the request body, per endpoint:
 
 | Endpoint | Key |
 |---|---|
-| `POST /v1/chat/completions` | the `messages` array, serialized in order |
+| `POST /v1/chat/completions` | `tools` + the `messages` array, serialized in order |
 | `POST /v1/completions` | the `prompt` field |
-| `POST /v1/messages` (Anthropic-style) | `system` + the `messages` array |
+| `POST /v1/messages` (Anthropic-style) | `tools` + the `messages` array |
+| `POST /v1/responses` (OpenAI Responses API) | `instructions` + `tools` + the `input` field |
+
+The stable part of a session comes first and the growing conversation last, so
+each turn of an agent session extends the previous turn's key instead of
+replacing it.
 
 Multimodal parts are handled too: remote media URLs can be rejected up front via
 `proxy.remote_media_url_policy` (set it to a 4xx/5xx status to refuse requests
@@ -170,6 +175,7 @@ before it runs out of CPU.
 | POST | `/v1/chat/completions` | proxied, cache-aware routing |
 | POST | `/v1/completions` | proxied, cache-aware routing |
 | POST | `/v1/messages` | proxied, cache-aware routing |
+| POST | `/v1/responses` | proxied, cache-aware routing |
 | GET | `/v1/models` | proxied, then **cached for 10 minutes** |
 | GET | `/health` | healthy replica count; `503` when none are healthy |
 | GET | `/workers` | per-replica load, health, circuit-breaker state |

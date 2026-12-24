@@ -80,6 +80,7 @@ pub fn extract_request_text(json: Option<&serde_json::Value>, path: &str) -> Str
         "/v1/chat/completions" => extract_chat_text(json).unwrap_or_default(),
         "/v1/completions" => extract_completion_text(json).unwrap_or_default(),
         "/v1/messages" => extract_messages_text(json).unwrap_or_default(),
+        "/v1/responses" => extract_responses_text(json).unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -128,8 +129,42 @@ fn extract_messages_text(json: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Extract text from the OpenAI Responses API format (`/v1/responses`).
+/// Order: instructions → tools → input.
+///
+/// `instructions` and `tools` are the stable part of an agent session and
+/// `input` is the growing conversation, so putting them in that order gives the
+/// prefix tree the same shape it already sees for chat completions.
+///
+/// `input` is serialized whole, whether it is a plain string or the array of
+/// items (`message`, `function_call`, `function_call_output`, `reasoning`, ...)
+/// that agent clients send. Serializing the value rather than walking it keeps
+/// this in step with `extract_chat_text`, and means item types added upstream
+/// still contribute to the prefix instead of silently dropping out of it.
+fn extract_responses_text(json: &serde_json::Value) -> Option<String> {
+    let mut text = String::new();
+
+    if let Some(instructions) = json.get("instructions") {
+        text.push_str(&instructions.to_string());
+    }
+
+    if let Some(tools) = json.get("tools") {
+        text.push_str(&tools.to_string());
+    }
+
+    if let Some(input) = json.get("input") {
+        text.push_str(&input.to_string());
+    }
+
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 // ------------------------------------------------------------------
-// Remote-media (image_url / video_url) SSRF guard
+// Remote-media (image_url / video_url / input_image) SSRF guard
 // ------------------------------------------------------------------
 
 const REMOTE_MEDIA_ERROR_BODY: &str = r#"{"error":{"message":"Remote image/video URLs are not permitted.","type":"invalid_request_error","code":"remote_media_url_disallowed"}}"#;
@@ -142,7 +177,41 @@ fn get_media_url<'v>(item: &'v serde_json::Value, key: &str) -> Option<&'v str> 
     media.as_str().or_else(|| media.get("url")?.as_str())
 }
 
-/// Validate that no `image_url` or `video_url` in the request contains a remote URL.
+/// Map a content part's `type` to the field its URL lives under.
+///
+/// Chat Completions and Anthropic messages use `image_url` / `video_url`; the
+/// Responses API names the part `input_image` but still carries the URL under
+/// `image_url`. The table is shared across all paths on purpose: recognizing a
+/// part type that a given API would not send only makes the guard stricter,
+/// never weaker.
+fn media_url_field(part_type: &str) -> Option<&'static str> {
+    match part_type {
+        "image_url" => Some("image_url"),
+        "video_url" => Some("video_url"),
+        "input_image" => Some("image_url"),
+        _ => None,
+    }
+}
+
+/// Whether any part of one `content[]` array carries a non-`data:` URL.
+fn parts_carry_remote_media(parts: &[serde_json::Value]) -> bool {
+    parts.iter().any(|part| {
+        let Some(field) = part
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .and_then(media_url_field)
+        else {
+            return false;
+        };
+        // An `input_image` may carry a `file_id` instead of a URL; no URL means
+        // nothing remote to block.
+        get_media_url(part, field)
+            .and_then(|url| url.as_bytes().get(..5))
+            .is_some_and(|p| !p.eq_ignore_ascii_case(b"data:"))
+    })
+}
+
+/// Validate that no image or video part in the request contains a remote URL.
 /// Operates on an already-parsed `serde_json::Value` (from `proxy_request`).
 ///
 /// Returns `Ok(())` if the request is allowed, or `Err((status, body))` if it must be blocked.
@@ -151,8 +220,7 @@ pub fn validate_remote_media(
     path: &str,
     policy: u16,
 ) -> Result<(), (StatusCode, String)> {
-    // Allow if policy == 200, or path is not chat-like, or JSON didn't parse.
-    if policy == 200 || !matches!(path, "/v1/chat/completions" | "/v1/messages") {
+    if policy == 200 {
         return Ok(());
     }
     let json = match json {
@@ -160,28 +228,26 @@ pub fn validate_remote_media(
         None => return Ok(()),
     };
 
-    let Some(msgs) = json.get("messages").and_then(serde_json::Value::as_array) else {
+    // Both shapes are an array of items that each hold a `content[]` array:
+    // `messages` for chat completions and Anthropic messages, `input` for the
+    // Responses API. Any other path carries no media parts to check.
+    let items = match path {
+        "/v1/chat/completions" | "/v1/messages" => json.get("messages"),
+        "/v1/responses" => json.get("input"),
+        _ => return Ok(()),
+    };
+    let Some(items) = items.and_then(serde_json::Value::as_array) else {
         return Ok(());
     };
 
-    for msg in msgs {
-        let Some(parts) = msg.get("content").and_then(serde_json::Value::as_array) else {
+    for item in items {
+        let Some(parts) = item.get("content").and_then(serde_json::Value::as_array) else {
             continue;
         };
-        for part in parts {
-            let key = match part.get("type").and_then(serde_json::Value::as_str) {
-                Some("image_url") => "image_url",
-                Some("video_url") => "video_url",
-                _ => continue,
-            };
-            let is_remote = get_media_url(part, key)
-                .and_then(|url| url.as_bytes().get(..5))
-                .is_some_and(|p| !p.eq_ignore_ascii_case(b"data:"));
-            if is_remote {
-                warn!("{} blocked remote media URL in request", path);
-                let status = StatusCode::from_u16(policy).unwrap_or(StatusCode::BAD_REQUEST);
-                return Err((status, REMOTE_MEDIA_ERROR_BODY.to_string()));
-            }
+        if parts_carry_remote_media(parts) {
+            warn!("{} blocked remote media URL in request", path);
+            let status = StatusCode::from_u16(policy).unwrap_or(StatusCode::BAD_REQUEST);
+            return Err((status, REMOTE_MEDIA_ERROR_BODY.to_string()));
         }
     }
 
@@ -714,5 +780,163 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("not permitted"));
+    }
+
+    // ----------------------------------------------------------------
+    // /v1/responses (OpenAI Responses API)
+    // ----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_responses_string_input_is_extracted() {
+        let json = parse_json(r#"{"model":"m","input":"summarize this"}"#);
+        let text = extract_request_text(json.as_ref(), "/v1/responses");
+        assert!(text.contains("summarize this"));
+    }
+
+    #[tokio::test]
+    async fn test_responses_item_array_input_is_extracted() {
+        let json = parse_json(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello there"}]}]}"#,
+        );
+        let text = extract_request_text(json.as_ref(), "/v1/responses");
+        assert!(text.contains("hello there"));
+    }
+
+    #[tokio::test]
+    async fn test_responses_instructions_and_tools_precede_input() {
+        let json = parse_json(
+            r#"{"instructions":"BE_TERSE","tools":[{"name":"TOOL_X"}],"input":"INPUT_Y"}"#,
+        );
+        let text = extract_request_text(json.as_ref(), "/v1/responses");
+        let (i, t, p) = (
+            text.find("BE_TERSE").unwrap(),
+            text.find("TOOL_X").unwrap(),
+            text.find("INPUT_Y").unwrap(),
+        );
+        assert!(
+            i < t && t < p,
+            "expected instructions → tools → input, got {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_responses_non_message_items_contribute_to_prefix() {
+        // Agent clients replay function calls and reasoning items verbatim; they
+        // are part of the prompt the engine sees, so they must shape the prefix.
+        let json = parse_json(
+            r#"{"input":[{"type":"function_call","name":"get_weather","arguments":"{}"},{"type":"function_call_output","output":"sunny"},{"type":"reasoning","summary":[]}]}"#,
+        );
+        let text = extract_request_text(json.as_ref(), "/v1/responses");
+        assert!(text.contains("get_weather"));
+        assert!(text.contains("sunny"));
+    }
+
+    #[tokio::test]
+    async fn test_responses_growing_session_shares_a_prefix() {
+        // The whole point of the route: turn 2 must extend turn 1's text rather
+        // than hash to something unrelated.
+        let turn1 = parse_json(
+            r#"{"instructions":"sys","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"one"}]}]}"#,
+        );
+        let turn2 = parse_json(
+            r#"{"instructions":"sys","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"one"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"two"}]}]}"#,
+        );
+        let t1 = extract_request_text(turn1.as_ref(), "/v1/responses");
+        let t2 = extract_request_text(turn2.as_ref(), "/v1/responses");
+
+        let shared = t1
+            .char_indices()
+            .zip(t2.chars())
+            .take_while(|((_, a), b)| a == b)
+            .count();
+        // All of turn 1 bar the closing `]` of `input` is a prefix of turn 2.
+        assert!(
+            shared >= t1.chars().count() - 1,
+            "only {shared} of {} chars shared",
+            t1.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_responses_empty_body_yields_empty_text() {
+        let json = parse_json(r#"{"model":"m"}"#);
+        assert!(extract_request_text(json.as_ref(), "/v1/responses").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_responses_block_remote_input_image() {
+        let json = parse_json(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]}"#,
+        );
+        let result = validate_remote_media(json.as_ref(), "/v1/responses", 400);
+        assert_eq!(
+            response_status(result.unwrap_err()),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn test_responses_block_remote_input_image_object_form() {
+        let json = parse_json(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":{"url":"http://example.com/a.png"}}]}]}"#,
+        );
+        let result = validate_remote_media(json.as_ref(), "/v1/responses", 400);
+        assert_eq!(
+            response_status(result.unwrap_err()),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn test_responses_allow_data_uri_input_image() {
+        let json = parse_json(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,abc"}]}]}"#,
+        );
+        assert!(validate_remote_media(json.as_ref(), "/v1/responses", 400).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_responses_allow_input_image_with_file_id() {
+        // No URL at all: nothing remote to block.
+        let json = parse_json(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_image","file_id":"file-123"}]}]}"#,
+        );
+        assert!(validate_remote_media(json.as_ref(), "/v1/responses", 400).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_responses_allow_string_input() {
+        let json = parse_json(r#"{"input":"just text"}"#);
+        assert!(validate_remote_media(json.as_ref(), "/v1/responses", 400).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_responses_allow_when_policy_is_200() {
+        let json = parse_json(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]}"#,
+        );
+        assert!(validate_remote_media(json.as_ref(), "/v1/responses", 200).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_responses_guard_ignores_messages_field() {
+        // A Responses body has no `messages`; the guard must not read the wrong
+        // field and miss (or invent) a violation.
+        let json = parse_json(
+            r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":"https://example.com/a.png"}]}],"input":"text"}"#,
+        );
+        assert!(validate_remote_media(json.as_ref(), "/v1/responses", 400).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_chat_completions_still_blocked_after_refactor() {
+        let json = parse_json(
+            r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":"https://example.com/a.png"}]}]}"#,
+        );
+        let result = validate_remote_media(json.as_ref(), "/v1/chat/completions", 400);
+        assert_eq!(
+            response_status(result.unwrap_err()),
+            StatusCode::BAD_REQUEST
+        );
     }
 }
