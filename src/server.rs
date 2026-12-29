@@ -34,6 +34,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/completions", post(completions_handler))
         .route("/v1/messages", post(messages_handler))
+        .route("/v1/responses", post(responses_handler))
         .route("/v1/models", get(models_handler))
         .route("/health", get(health_handler))
         .route("/workers", get(workers_handler))
@@ -88,6 +89,24 @@ async fn messages_handler(
         &state.client,
         &router,
         "/v1/messages",
+        &reqwest::Method::POST,
+        body,
+        &headers,
+        &state.proxy_config,
+    )
+    .await
+}
+
+async fn responses_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let router = state.router.load();
+    proxy::proxy_request(
+        &state.client,
+        &router,
+        "/v1/responses",
         &reqwest::Method::POST,
         body,
         &headers,

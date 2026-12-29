@@ -276,3 +276,145 @@ impl Drop for CacheRouter {
         self.eviction_shutdown.store(true, Ordering::Relaxed);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit_breaker::CircuitBreakerConfig;
+    use crate::config::HealthConfig;
+    use crate::proxy::extract_request_text;
+
+    fn router_with(n: usize) -> CacheRouter {
+        let workers: Arc<[Arc<Worker>]> = (0..n)
+            .map(|i| {
+                Arc::new(Worker::new(
+                    format!("http://w{i}"),
+                    // `is_available` is `load < max_load`, so 0 would make every
+                    // worker unavailable and select_worker would return None.
+                    64,
+                    0,
+                    HealthConfig {
+                        endpoint: "/v1/models".to_string(),
+                        interval: Duration::from_secs(10),
+                        failure_threshold: 3,
+                        success_threshold: 2,
+                    },
+                    CircuitBreakerConfig::default(),
+                ))
+            })
+            .collect();
+
+        CacheRouter::new(
+            workers,
+            CacheConfig {
+                cache_threshold: 0.5,
+                match_abs_threshold: 0,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 1.5,
+                // 0 keeps the background eviction task from being spawned, so
+                // the test needs no reactor of its own.
+                eviction_interval_secs: 0,
+                max_tree_size: 1 << 20,
+                daily_cleanup_hour_utc: -1,
+            },
+        )
+    }
+
+    fn responses_body(turns: &[&str]) -> String {
+        let items: Vec<String> = turns
+            .iter()
+            .map(|t| {
+                format!(
+                    r#"{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{t}"}}]}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"model":"m","instructions":"you are a helpful assistant","input":[{}]}}"#,
+            items.join(",")
+        )
+    }
+
+    fn routing_text(body: &str) -> String {
+        let json: Option<serde_json::Value> = serde_json::from_str(body).ok();
+        extract_request_text(json.as_ref(), "/v1/responses")
+    }
+
+    /// A two-turn Responses session must land on the same worker: turn 2 repeats
+    /// turn 1 and appends to it, which is exactly the shape cache-aware routing
+    /// exists for. Before `/v1/responses` was routed explicitly this text was
+    /// empty and both turns went to whichever worker was least loaded.
+    ///
+    /// The worker that served turn 1 is deliberately given some load before
+    /// turn 2, so least-load would pick a *different* worker. Without that, all
+    /// workers sit at 0 and the random tie-break in `select_worker` returns the
+    /// same index about 1 run in 4 — a broken extractor would then surface as a
+    /// flaky failure rather than a deterministic one. The added load stays
+    /// under `balance_abs_threshold`, so it does not trip the imbalance check
+    /// that would deliberately route away from a cached worker.
+    #[test]
+    fn test_responses_two_turn_session_hits_same_worker() {
+        let router = router_with(4);
+
+        let turn1 = routing_text(&responses_body(&["what is the capital of France"]));
+        assert!(!turn1.is_empty(), "turn 1 produced no routing text");
+
+        let first = router.select_worker(&turn1, None).expect("turn 1 routed");
+        router.record_routed(first, &turn1);
+
+        let turn2 = routing_text(&responses_body(&[
+            "what is the capital of France",
+            "and what is its population",
+        ]));
+
+        // The prefix must be attributed to the worker that served turn 1 ...
+        let matched = router.tree.prefix_match_with_counts(&turn2);
+        assert_eq!(
+            matched.tenant.as_ref(),
+            router.workers[first].url(),
+            "turn 2's prefix was attributed to {} instead of the worker that served turn 1 ({})",
+            matched.tenant,
+            router.workers[first].url()
+        );
+        assert!(
+            matched.matched_char_count > 0,
+            "turn 2 matched no characters of turn 1's prefix"
+        );
+
+        // ... and that attribution must actually decide the route, even when
+        // least-load points elsewhere.
+        router.workers[first].increment_load();
+        router.workers[first].increment_load();
+        let loads: Vec<usize> = router.workers.iter().map(|w| w.effective_load()).collect();
+        assert!(
+            loads[first]
+                > *loads
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != first)
+                    .map(|(_, l)| l)
+                    .min()
+                    .unwrap(),
+            "test setup failed to make the cached worker the non-obvious choice: {loads:?}"
+        );
+
+        let second = router.select_worker(&turn2, None).expect("turn 2 routed");
+        assert_eq!(
+            first,
+            second,
+            "turn 2 left the worker that holds the prefix ({} -> {}), loads={:?}",
+            router.workers[first].url(),
+            router.workers[second].url(),
+            loads
+        );
+    }
+
+    /// Guards the regression the issue describes: with no extractor for the
+    /// path, the routing text is empty and affinity is impossible.
+    #[test]
+    fn test_unrouted_path_still_yields_empty_text() {
+        assert!(!routing_text(r#"{"input":"x"}"#).is_empty());
+        let json: Option<serde_json::Value> = serde_json::from_str(r#"{"input":"x"}"#).ok();
+        assert!(extract_request_text(json.as_ref(), "/v1/embeddings").is_empty());
+    }
+}
