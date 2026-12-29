@@ -109,9 +109,17 @@ fn extract_completion_text(json: &serde_json::Value) -> Option<String> {
 }
 
 /// Extract text from Anthropic /v1/messages format.
-/// Order: tools → messages (system prompt is typically stable, messages vary).
+/// Order: system → tools → messages (the stable parts first, messages vary).
 fn extract_messages_text(json: &serde_json::Value) -> Option<String> {
     let mut text = String::new();
+
+    // Anthropic carries the system prompt in a top-level field rather than as a
+    // message, and the engine renders it ahead of everything else, so it is the
+    // front of the KV prefix. Leaving it out made two sessions that share a
+    // first message but have different system prompts produce the same key.
+    if let Some(system) = json.get("system") {
+        text.push_str(&system.to_string());
+    }
 
     if let Some(tools) = json.get("tools") {
         text.push_str(&tools.to_string());
@@ -697,6 +705,76 @@ mod tests {
         let json = parse_json(r#"{"prompt":"summarize"}"#);
         let text = extract_request_text(json.as_ref(), "/v1/completions");
         assert_eq!(text, "summarize");
+    }
+
+    #[tokio::test]
+    async fn test_messages_system_string_is_in_the_key() {
+        let json =
+            parse_json(r#"{"system":"BE_TERSE","messages":[{"role":"user","content":"hi"}]}"#);
+        let text = extract_request_text(json.as_ref(), "/v1/messages");
+        assert!(text.contains("BE_TERSE"), "system missing from key: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_messages_system_block_array_is_in_the_key() {
+        // Anthropic also allows system as an array of text blocks.
+        let json = parse_json(
+            r#"{"system":[{"type":"text","text":"BE_TERSE"}],"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let text = extract_request_text(json.as_ref(), "/v1/messages");
+        assert!(text.contains("BE_TERSE"), "system missing from key: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_messages_system_precedes_tools_and_messages() {
+        let json = parse_json(
+            r#"{"system":"SYS_A","tools":[{"name":"TOOL_B"}],"messages":[{"role":"user","content":"MSG_C"}]}"#,
+        );
+        let text = extract_request_text(json.as_ref(), "/v1/messages");
+        let (s, t, m) = (
+            text.find("SYS_A").unwrap(),
+            text.find("TOOL_B").unwrap(),
+            text.find("MSG_C").unwrap(),
+        );
+        assert!(
+            s < t && t < m,
+            "expected system -> tools -> messages, got {text}"
+        );
+    }
+
+    /// The point of the fix: differing system prompts must not collapse to one
+    /// key just because the first message happens to match.
+    #[tokio::test]
+    async fn test_messages_differing_system_prompts_diverge_immediately() {
+        let a = parse_json(
+            r#"{"system":"you are a pirate","messages":[{"role":"user","content":"hello"}]}"#,
+        );
+        let b = parse_json(
+            r#"{"system":"you are a lawyer","messages":[{"role":"user","content":"hello"}]}"#,
+        );
+        let ta = extract_request_text(a.as_ref(), "/v1/messages");
+        let tb = extract_request_text(b.as_ref(), "/v1/messages");
+        assert_ne!(ta, tb);
+
+        // They must diverge inside the system prompt, not only at the tail --
+        // the radix tree matches by prefix, so a late divergence would still be
+        // scored as a long shared prefix and routed as a hit.
+        let shared = ta
+            .chars()
+            .zip(tb.chars())
+            .take_while(|(x, y)| x == y)
+            .count();
+        assert!(
+            shared < "{\"system\":\"you are a ".len() + 4,
+            "keys shared {shared} leading chars; divergence is too late to matter"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_messages_without_system_still_works() {
+        let json = parse_json(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        let text = extract_request_text(json.as_ref(), "/v1/messages");
+        assert!(text.contains("hi"));
     }
 
     #[tokio::test]

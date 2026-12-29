@@ -71,7 +71,7 @@ The prefix key is built from the request body, per endpoint:
 |---|---|
 | `POST /v1/chat/completions` | the `messages` array, serialized in order |
 | `POST /v1/completions` | the `prompt` field |
-| `POST /v1/messages` (Anthropic-style) | `system` + the `messages` array |
+| `POST /v1/messages` (Anthropic-style) | `system` + `tools` + the `messages` array |
 
 Multimodal parts are handled too: remote media URLs can be rejected up front via
 `proxy.remote_media_url_policy` (set it to a 4xx/5xx status to refuse requests
