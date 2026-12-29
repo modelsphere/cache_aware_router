@@ -71,22 +71,17 @@ The prefix key is built from the request body, per endpoint:
 |---|---|
 | `POST /v1/chat/completions` | `tools` + the `messages` array, serialized in order |
 | `POST /v1/completions` | the `prompt` field |
-| `POST /v1/messages` (Anthropic-style) | `tools` + the `messages` array |
+| `POST /v1/messages` (Anthropic-style) | `system` + `tools` + the `messages` array |
 | `POST /v1/responses` (OpenAI Responses API) | `instructions` + `tools` + the `input` field |
 
 The stable part of a session comes first and the growing conversation last, so
 each turn of an agent session extends the previous turn's key instead of
 replacing it.
 
-Two known gaps in the keys above:
-
-- `/v1/messages` does not include Anthropic's top-level `system` field, even
-  though the engine renders it first. Two sessions that share a first message
-  but have different system prompts therefore produce the same key.
-- `/v1/responses` keys only on what the request carries. A client that keeps
-  state on the server — `store` with `previous_response_id`, a `conversation`,
-  or `item_reference` items — sends only the new turn, so the key is short and
-  unrelated to the earlier turns.
+One known gap in the keys above: `/v1/responses` keys only on what the request
+carries. A client that keeps state on the server — `store` with
+`previous_response_id`, a `conversation`, or `item_reference` items — sends only
+the new turn, so the key is short and unrelated to the earlier turns.
 
 Multimodal parts are handled too: remote media URLs can be rejected up front via
 `proxy.remote_media_url_policy` (set it to a 4xx/5xx status to refuse requests
